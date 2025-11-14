@@ -1,0 +1,208 @@
+import java.io.*;
+import java.time.LocalDate;
+import java.util.*;
+
+class Habit {
+    private String name;
+    private int streak;
+    private LocalDate lastUpdatedDate;
+    private int totalDays;
+    private int daysMaintained;
+
+    public Habit(String name) {
+        this.name = name;
+        this.streak = 0;
+        this.lastUpdatedDate = null;
+        this.totalDays = 0;
+        this.daysMaintained = 0;
+    }
+
+    public Habit(String name, int streak, LocalDate lastUpdatedDate, int totalDays, int daysMaintained) {
+        this.name = name;
+        this.streak = streak;
+        this.lastUpdatedDate = lastUpdatedDate;
+        this.totalDays = totalDays;
+        this.daysMaintained = daysMaintained;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public int getStreak() {
+        return streak;
+    }
+
+    public int getTotalDays() {
+        return totalDays;
+    }
+
+    public int getDaysMaintained() {
+        return daysMaintained;
+    }
+
+    public void markCompleted() {
+        LocalDate today = LocalDate.now();
+
+        if (lastUpdatedDate == null || !lastUpdatedDate.equals(today)) {
+            streak++;
+            daysMaintained++;
+            totalDays++;
+            lastUpdatedDate = today;
+        } else {
+            System.out.println("You already completed this habit today!");
+        }
+    }
+
+    public double getConsistencyPercentage() {
+        if (totalDays == 0) return 0;
+        return (daysMaintained * 100.0) / totalDays;
+    }
+
+    @Override
+    public String toString() {
+        return name + "|" + streak + "|" + lastUpdatedDate + "|" + totalDays + "|" + daysMaintained;
+    }
+}
+
+class FileHandler {
+    private static final String FILE_NAME = "habits.txt";
+
+    public static void saveHabits(List<Habit> habits) {
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(FILE_NAME))) {
+            for (Habit habit : habits) {
+                writer.write(habit.toString());
+                writer.newLine();
+            }
+        } catch (IOException e) {
+            System.out.println("Error saving habits: " + e.getMessage());
+        }
+    }
+
+    public static List<Habit> loadHabits() {
+        List<Habit> habits = new ArrayList<>();
+
+        File file = new File(FILE_NAME);
+        if (!file.exists()) return habits;
+
+        try (BufferedReader reader = new BufferedReader(new FileReader(FILE_NAME))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String[] p = line.split("\\|");
+                String name = p[0];
+                int streak = Integer.parseInt(p[1]);
+                LocalDate lastDate = p[2].equals("null") ? null : LocalDate.parse(p[2]);
+                int totalDays = Integer.parseInt(p[3]);
+                int daysMaintained = Integer.parseInt(p[4]);
+
+                habits.add(new Habit(name, streak, lastDate, totalDays, daysMaintained));
+            }
+        } catch (IOException e) {
+            System.out.println("Error loading habits: " + e.getMessage());
+        }
+
+        return habits;
+    }
+}
+
+public class HabitTracker {
+    private static List<Habit> habits = new ArrayList<>();
+    private static Scanner sc = new Scanner(System.in);
+
+    public static void addHabit() {
+        System.out.print("Enter new habit name: ");
+        String name = sc.nextLine();
+        habits.add(new Habit(name));
+        System.out.println("Habit added successfully!");
+    }
+
+    public static void markHabit() {
+        if (habits.isEmpty()) {
+            System.out.println("No habits found!");
+            return;
+        }
+
+        System.out.println("\nSelect a habit to mark as completed:");
+        for (int i = 0; i < habits.size(); i++) {
+            System.out.println((i + 1) + ". " + habits.get(i).getName());
+        }
+
+        int choice = sc.nextInt();
+        sc.nextLine();
+
+        if (choice < 1 || choice > habits.size()) {
+            System.out.println("Invalid choice!");
+            return;
+        }
+
+        habits.get(choice - 1).markCompleted();
+        System.out.println("Habit marked for today!");
+    }
+
+    public static void showHabits() {
+        if (habits.isEmpty()) {
+            System.out.println("No habits found!");
+            return;
+        }
+
+        System.out.println("\nYour Habits:");
+        for (Habit habit : habits) {
+            System.out.println("Habit: " + habit.getName());
+            System.out.println("Streak: " + habit.getStreak());
+            System.out.println("Consistency: " + habit.getConsistencyPercentage() + "%");
+            System.out.println("----------------------------------");
+        }
+    }
+
+    public static void predictConsistency() {
+        if (habits.isEmpty()) {
+            System.out.println("No habits available!");
+            return;
+        }
+
+        System.out.println("\nConsistency Prediction:");
+        for (Habit habit : habits) {
+            double p = habit.getConsistencyPercentage();
+            System.out.println("Habit: " + habit.getName());
+
+            if (p > 80)
+                System.out.println("Excellent! You are highly consistent.");
+            else if (p > 50)
+                System.out.println("Good! But try improving your daily completion.");
+            else
+                System.out.println("Warning! You might break the streak soon.");
+
+            System.out.println("----------------------------------");
+        }
+    }
+
+    public static void main(String[] args) {
+        habits = FileHandler.loadHabits();
+
+        while (true) {
+            System.out.println("\n===== SMART HABIT TRACKER =====");
+            System.out.println("1. Add Habit");
+            System.out.println("2. Mark Habit Completed");
+            System.out.println("3. Show All Habits");
+            System.out.println("4. Predict Consistency");
+            System.out.println("5. Save & Exit");
+            System.out.print("Enter choice: ");
+
+            int choice = sc.nextInt();
+            sc.nextLine();
+
+            switch (choice) {
+                case 1 -> addHabit();
+                case 2 -> markHabit();
+                case 3 -> showHabits();
+                case 4 -> predictConsistency();
+                case 5 -> {
+                    FileHandler.saveHabits(habits);
+                    System.out.println("Data saved. Exiting...");
+                    return;
+                }
+                default -> System.out.println("Invalid choice!");
+            }
+        }
+    }
+}
