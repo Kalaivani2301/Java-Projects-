@@ -1,0 +1,454 @@
+import java.io.*;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
+/**
+ * Smart Queue Prediction System - single-file version
+ *
+ * Save as SmartQueueApp.java, compile and run:
+ * javac SmartQueueApp.java
+ * java SmartQueueApp
+ *
+ * The program will create/append to history.csv and served_log.csv in working directory.
+ */
+
+/* ---------------------
+   ENUM: ServiceType
+   --------------------- */
+enum ServiceType {
+    GENERAL,
+    FAST,
+    PREMIUM;
+
+    public static ServiceType fromString(String s) {
+        if (s == null) return GENERAL;
+        s = s.trim().toUpperCase();
+        try {
+            return ServiceType.valueOf(s);
+        } catch (Exception e) {
+            return GENERAL;
+        }
+    }
+}
+
+/* ---------------------
+   CLASS: User
+   --------------------- */
+class User {
+    private static final AtomicInteger ID_GEN = new AtomicInteger(1000);
+
+    private final int ticketId;
+    private final String name;
+    private final int priorityLevel; // higher = higher priority
+    private final int age;
+    private final ServiceType serviceType;
+    private final LocalDateTime ticketTime; // time of joining
+    private final int expectedServiceDuration; // minutes
+
+    public User(String name, int priorityLevel, int age, ServiceType serviceType, int expectedServiceDuration) {
+        this.ticketId = ID_GEN.getAndIncrement();
+        this.name = name;
+        this.priorityLevel = priorityLevel;
+        this.age = age;
+        this.serviceType = serviceType;
+        this.ticketTime = LocalDateTime.now();
+        this.expectedServiceDuration = expectedServiceDuration;
+    }
+
+    // recreation constructor (not used in main flow but provided)
+    public User(int ticketId, String name, int priorityLevel, int age, ServiceType serviceType, LocalDateTime ticketTime, int expectedServiceDuration) {
+        this.ticketId = ticketId;
+        this.name = name;
+        this.priorityLevel = priorityLevel;
+        this.age = age;
+        this.serviceType = serviceType;
+        this.ticketTime = ticketTime;
+        this.expectedServiceDuration = expectedServiceDuration;
+    }
+
+    public int getTicketId() { return ticketId; }
+    public String getName() { return name; }
+    public int getPriorityLevel() { return priorityLevel; }
+    public int getAge() { return age; }
+    public ServiceType getServiceType() { return serviceType; }
+    public LocalDateTime getTicketTime() { return ticketTime; }
+    public int getExpectedServiceDuration() { return expectedServiceDuration; }
+
+    public String toCsvLine() {
+        DateTimeFormatter fmt = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
+        return String.format("%d,%s,%d,%d,%s,%s,%d",
+                ticketId, escape(name), priorityLevel, age, serviceType.name(), ticketTime.format(fmt), expectedServiceDuration);
+    }
+
+    private String escape(String s) {
+        return s.replace(",", " ");
+    }
+
+    @Override
+    public String toString() {
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        return String.format("Ticket #%d | %s | Priority:%d | Age:%d | Service:%s | Joined:%s | EstDur:%dmin",
+                ticketId, name, priorityLevel, age, serviceType.name(), ticketTime.format(fmt), expectedServiceDuration);
+    }
+}
+
+/* ---------------------
+   CLASS: Predictor
+   --------------------- */
+/**
+ * Predictor: learns average service durations from history CSV and
+ * provides estimated duration for a service type.
+ *
+ * History file format (CSV): serviceType,durationMinutes
+ * Example line: GENERAL,12
+ */
+class Predictor {
+    private final Path historyPath;
+    private final Map<ServiceType, List<Integer>> durations = new EnumMap<>(ServiceType.class);
+
+    public Predictor(String historyFile) {
+        this.historyPath = Paths.get(historyFile);
+        for (ServiceType st : ServiceType.values()) durations.put(st, new ArrayList<>());
+        loadHistory();
+    }
+
+    private void loadHistory() {
+        if (Files.notExists(historyPath)) {
+            try {
+                Files.createFile(historyPath);
+            } catch (IOException e) {
+                System.err.println("Couldn't create history file: " + e.getMessage());
+            }
+            return;
+        }
+        try (BufferedReader br = Files.newBufferedReader(historyPath)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split(",");
+                if (parts.length < 2) continue;
+                try {
+                    ServiceType st = ServiceType.fromString(parts[0]);
+                    int dur = Integer.parseInt(parts[1].trim());
+                    durations.get(st).add(dur);
+                } catch (Exception ignored) {}
+            }
+        } catch (IOException e) {
+            System.err.println("Failed to read history: " + e.getMessage());
+        }
+    }
+
+    // Returns average duration rounded up to nearest minute; falls back to sensible defaults
+    public int getEstimatedDuration(ServiceType st) {
+        List<Integer> list = durations.get(st);
+        if (list == null || list.isEmpty()) {
+            // default durations if no history yet
+            switch (st) {
+                case FAST: return 5;
+                case PREMIUM: return 8;
+                default: return 12;
+            }
+        }
+        double sum = 0;
+        for (int d : list) sum += d;
+        int avg = (int) Math.ceil(sum / list.size());
+        if (avg < 1) avg = 1;
+        return avg;
+    }
+
+    // Add a completed service duration to history (append to CSV)
+    public void addHistoryRecord(ServiceType st, int durationMinutes) {
+        durations.get(st).add(durationMinutes);
+        try (BufferedWriter bw = Files.newBufferedWriter(historyPath, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+            bw.write(st.name() + "," + durationMinutes);
+            bw.newLine();
+        } catch (IOException e) {
+            System.err.println("Failed to write history: " + e.getMessage());
+        }
+    }
+
+    // Provide a short summary (averages) for display
+    public Map<ServiceType, Integer> getAverages() {
+        Map<ServiceType, Integer> map = new EnumMap<>(ServiceType.class);
+        for (ServiceType st : ServiceType.values()) {
+            map.put(st, getEstimatedDuration(st));
+        }
+        return map;
+    }
+}
+
+/* ---------------------
+   CLASS: QueueManager
+   --------------------- */
+/**
+ * QueueManager: keeps an in-memory PriorityQueue with logic to order users.
+ * Ordering rules (Comparator):
+ *  1) higher priorityLevel first
+ *  2) older age first (higher age)
+ *  3) earlier ticketTime first
+ */
+class QueueManager {
+    private final PriorityQueue<User> queue;
+    private final Predictor predictor;
+
+    public QueueManager(Predictor predictor) {
+        this.predictor = predictor;
+        this.queue = new PriorityQueue<>(userComparator());
+    }
+
+    private Comparator<User> userComparator() {
+        return Comparator.comparingInt(User::getPriorityLevel).reversed()
+                .thenComparingInt(User::getAge).reversed()
+                .thenComparing(User::getTicketTime);
+    }
+
+    public void addUser(User u) {
+        queue.add(u);
+    }
+
+    // Serve next user (pop from PQ)
+    public User serveNext() {
+        return queue.poll();
+    }
+
+    public List<User> listQueue() {
+        // Return ordered list without removing: copy to list then sort
+        return queue.stream()
+                .sorted(userComparator())
+                .collect(Collectors.toList());
+    }
+
+    // Estimate waiting time (minutes) for a particular ticket id by summing estimated durations of users ahead in queue
+    public Optional<Integer> estimateWaitingTimeForTicket(int ticketId) {
+        List<User> ordered = listQueue();
+        int cum = 0;
+        boolean found = false;
+        for (User u : ordered) {
+            if (u.getTicketId() == ticketId) {
+                found = true;
+                break;
+            }
+            int dur = u.getExpectedServiceDuration();
+            if (dur <= 0) dur = predictor.getEstimatedDuration(u.getServiceType());
+            cum += dur;
+        }
+        return found ? Optional.of(cum) : Optional.empty();
+    }
+
+    // Total estimated waiting time for full queue (sum of estimated durations)
+    public int totalEstimatedQueueDuration() {
+        int sum = 0;
+        for (User u : listQueue()) {
+            int dur = u.getExpectedServiceDuration();
+            if (dur <= 0) dur = predictor.getEstimatedDuration(u.getServiceType());
+            sum += dur;
+        }
+        return sum;
+    }
+
+    public boolean isEmpty() { return queue.isEmpty(); }
+
+    public int size() { return queue.size(); }
+}
+
+/* ---------------------
+   CLASS: LogManager
+   --------------------- */
+/**
+ * LogManager: logs served customers and manages files
+ *
+ * served_log.csv fields:
+ * ticketId,name,serviceType,servedAt,serviceDurationMinutes,priority,age
+ */
+class LogManager {
+    private final Path servedLogPath;
+    private final DateTimeFormatter fmt = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
+
+    public LogManager(String servedLogFile) {
+        this.servedLogPath = Paths.get(servedLogFile);
+        if (Files.notExists(servedLogPath)) {
+            try {
+                Files.createFile(servedLogPath);
+            } catch (IOException e) {
+                System.err.println("Could not create served log file: " + e.getMessage());
+            }
+        }
+    }
+
+    public void logServed(User u, int actualServiceMinutes) {
+        String line = String.format("%d,%s,%s,%s,%d,%d,%d",
+                u.getTicketId(),
+                escape(u.getName()),
+                u.getServiceType().name(),
+                LocalDateTime.now().format(fmt),
+                actualServiceMinutes,
+                u.getPriorityLevel(),
+                u.getAge());
+        try (BufferedWriter bw = Files.newBufferedWriter(servedLogPath, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+            bw.write(line);
+            bw.newLine();
+        } catch (IOException e) {
+            System.err.println("Failed to write served log: " + e.getMessage());
+        }
+    }
+
+    private String escape(String s) {
+        return s.replace(",", " ");
+    }
+}
+
+/* ---------------------
+   PUBLIC CLASS: SmartQueueApp (contains main)
+   --------------------- */
+public class SmartQueueApp {
+    private static final Scanner sc = new Scanner(System.in);
+    private static final String HISTORY_FILE = "history.csv";
+    private static final String SERVED_LOG = "served_log.csv";
+
+    public static void main(String[] args) {
+        System.out.println("=== Smart Queue Prediction System ===");
+        Predictor predictor = new Predictor(HISTORY_FILE);
+        QueueManager qm = new QueueManager(predictor);
+        LogManager logManager = new LogManager(SERVED_LOG);
+
+        // Optionally seed sample users - uncomment to auto-seed
+        // seedSampleUsers(qm, predictor);
+
+        boolean running = true;
+        while (running) {
+            printMenu();
+            String choice = sc.nextLine().trim();
+            switch (choice) {
+                case "1":
+                    handleAddUser(qm, predictor);
+                    break;
+                case "2":
+                    handleViewQueue(qm);
+                    break;
+                case "3":
+                    handleEstimate(qm);
+                    break;
+                case "4":
+                    handleServeNext(qm, predictor, logManager);
+                    break;
+                case "5":
+                    showAverages(predictor);
+                    break;
+                case "6":
+                    running = false;
+                    System.out.println("Exiting. Goodbye!");
+                    break;
+                default:
+                    System.out.println("Unknown choice. Enter 1-6.");
+            }
+        }
+    }
+
+    private static void printMenu() {
+        System.out.println("\nMenu:");
+        System.out.println("1) Add user to queue");
+        System.out.println("2) View queue");
+        System.out.println("3) Estimate waiting time for ticket");
+        System.out.println("4) Serve next user");
+        System.out.println("5) Show predictor averages");
+        System.out.println("6) Exit");
+        System.out.print("Choice: ");
+    }
+
+    private static void handleAddUser(QueueManager qm, Predictor predictor) {
+        System.out.print("Name: ");
+        String name = sc.nextLine().trim();
+        if (name.isEmpty()) name = "Guest";
+
+        System.out.print("Priority level (0=normal, 1=low, 2=high, 3=vip): ");
+        int priority = readIntWithDefault(0);
+
+        System.out.print("Age: ");
+        int age = readIntWithDefault(25);
+
+        System.out.print("Service type (GENERAL, FAST, PREMIUM): ");
+        String st = sc.nextLine().trim();
+        ServiceType serviceType = ServiceType.fromString(st);
+
+        // Get expected duration from predictor by default
+        int est = predictor.getEstimatedDuration(serviceType);
+        System.out.printf("Predicted service duration for %s is %d minutes. Use this? (Y/n): ", serviceType.name(), est);
+        String useDefault = sc.nextLine().trim();
+        int finalEst = est;
+        if (useDefault.equalsIgnoreCase("n") || useDefault.equalsIgnoreCase("no")) {
+            System.out.print("Enter expected duration in minutes: ");
+            finalEst = readIntWithDefault(est);
+        }
+
+        User u = new User(name, priority, age, serviceType, finalEst);
+        qm.addUser(u);
+        System.out.println("Added: " + u.toString());
+        Optional<Integer> wt = qm.estimateWaitingTimeForTicket(u.getTicketId());
+        wt.ifPresent(i -> System.out.println("Estimated waiting time for your ticket: " + i + " minutes"));
+    }
+
+    private static void handleViewQueue(QueueManager qm) {
+        System.out.println("\nCurrent queue (" + qm.size() + "):");
+        List<User> list = qm.listQueue();
+        if (list.isEmpty()) {
+            System.out.println("[Empty]");
+            return;
+        }
+        for (User u : list) {
+            System.out.println(u.toString());
+        }
+        System.out.println("Total estimated queue time: " + qm.totalEstimatedQueueDuration() + " minutes");
+    }
+
+    private static void handleEstimate(QueueManager qm) {
+        System.out.print("Enter ticket id to estimate waiting time: ");
+        int id = readIntWithDefault(-1);
+        Optional<Integer> res = qm.estimateWaitingTimeForTicket(id);
+        if (res.isPresent()) {
+            System.out.println("Estimated waiting time for ticket #" + id + ": " + res.get() + " minutes");
+        } else {
+            System.out.println("Ticket id not found in queue.");
+        }
+    }
+
+    private static void handleServeNext(QueueManager qm, Predictor predictor, LogManager logManager) {
+        if (qm.isEmpty()) {
+            System.out.println("Queue is empty.");
+            return;
+        }
+        User next = qm.serveNext();
+        System.out.println("Serving next: " + next.toString());
+        System.out.print("Enter actual service duration (minutes) after serving: ");
+        int actual = readIntWithDefault(next.getExpectedServiceDuration());
+        // log to served log
+        logManager.logServed(next, actual);
+        // update predictor so future estimates get better
+        predictor.addHistoryRecord(next.getServiceType(), actual);
+        System.out.println("Logged and predictor updated. Served user removed from queue.");
+    }
+
+    private static void showAverages(Predictor predictor) {
+        System.out.println("Predictor averages (estimated durations in minutes):");
+        predictor.getAverages().forEach((k, v) -> System.out.println(k.name() + " -> " + v + " min"));
+    }
+
+    private static int readIntWithDefault(int def) {
+        String s = sc.nextLine().trim();
+        if (s.isEmpty()) return def;
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    // Optional method to create seed users for quick demo
+    private static void seedSampleUsers(QueueManager qm, Predictor predictor) {
+        qm.addUser(new User("Alice", 1, 30, ServiceType.GENERAL, predictor.getEstimatedDuration(ServiceType.GENERAL)));
+        qm.addUser(new User("Bob", 0, 22, ServiceType.FAST, predictor.getEstimatedDuration(ServiceType.FAST)));
+        qm.addUser(new User("Cathy", 3, 68, ServiceType.PREMIUM, predictor.getEstimatedDuration(ServiceType.PREMIUM)));
+    }
+}
